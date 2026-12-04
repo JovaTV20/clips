@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Clip-Zusammenfüger</title>
+<style>
+/* eine Spalte, große Tippflächen, immer dunkel */
+:root{--bg:#111419;--card:#1b2028;--line:#303846;--fg:#e8ebf0;--accent:#4f7df3;--on:#fff;--warn:#ffab5c;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif;padding-block:20px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+main{max-width:560px;margin:auto}
+h1{font-size:24px;margin:0 0 4px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-top:14px}
+.btn{display:block;width:100%;margin-top:10px;padding:14px;border:0;border-radius:10px;background:var(--accent);color:var(--on);font:600 16px system-ui,sans-serif;text-align:center;cursor:pointer}
+.btn:disabled{opacity:.4}
+.btn:focus-within,.btn:focus-visible{outline:3px solid var(--fg)}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+ol{max-height:260px;overflow:auto;padding-left:48px;margin:8px 0 0;overflow-wrap:anywhere}
+.warn{color:var(--warn);overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+<main>
+<h1>Clip-Zusammenfüger</h1>
+<div>Für MP4- und MOV-Clips. Alles bleibt auf deinem Handy.</div>
+<section>
+<label class="btn">ZIP-Datei wählen<input id="zip" type="file" accept=".zip,application/zip"></label>
+<label class="btn">Einzelne Videos wählen<input id="vids" type="file" accept=".mp4,.mov,.m4v" multiple></label>
+<div id="info" aria-live="polite"></div>
+<ol id="list"></ol>
+</section>
+<section>
+<button class="btn" id="go" disabled>Video erstellen</button>
+<div id="msg" aria-live="polite"></div>
+<div id="skip" class="warn"></div>
+<button class="btn" id="save" hidden>Video speichern</button>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let clips = [], result = null;
+
+function sortKey(name) {
+  const l = name.toLowerCase();
+  const b = l.match(/(?<![a-z])s(\d+)[\s_.\-]*e(\d+)/);
+  const s = l.match(/(?:season|staffel)[\s_.\-#]*(\d+)/);
+  const e = l.match(/(?:episode|folge)[\s_.\-#]*(\d+)/);
+  const sn = s ? +s[1] : b ? +b[1] : null, en = e ? +e[1] : b ? +b[2] : null;
+  return [sn === null && en === null ? 1 : 0, sn || 0, en || 0, l];
+}
+function compare(a, b) {
+  const x = sortKey(a.name), y = sortKey(b.name);
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || x[3].localeCompare(y[3], 'de', {numeric: true});
+}
+const isVideo = n => /\.(mp4|mov|m4v)$/i.test(n) && !n.includes('__MACOSX') && !n.split('/').pop().startsWith('.');
+
+/* ---------- ZIP lesen ---------- */
+const bytes = async (blob, a, b) => new Uint8Array(await blob.slice(a, b).arrayBuffer());
+const view = u => new DataView(u.buffer, u.byteOffset, u.byteLength);
+const u64 = (d, o) => d.getUint32(o) * 2 ** 32 + d.getUint32(o + 4);
+const le64 = (d, o) => d.getUint32(o, true) + d.getUint32(o + 4, true) * 2 ** 32;
+
+async function readZip(file) {
+  const tailStart = Math.max(0, file.size - 66000);
+  const tail = await bytes(file, tailStart, file.size), t = view(tail);
+  let p = tail.length - 22;
+  while (p >= 0 && t.getUint32(p, true) !== 0x06054b50) p--;
+  if (p < 0) throw Error('Das ist keine lesbare ZIP-Datei.');
+  let count = t.getUint16(p + 10, true), size = t.getUint32(p + 12, true), off = t.getUint32(p + 16, true);
+  if (count === 0xffff || size === 0xffffffff || off === 0xffffffff) {
+    const rec = le64(t, p - 20 + 8);
+    const z = view(await bytes(file, rec, rec + 56));
+    count = le64(z, 32); size = le64(z, 40); off = le64(z, 48);
+  }
+  const cd = await bytes(file, off, off + size), d = view(cd), out = [];
+  for (let i = 0, q = 0; i < count; i++) {
+    const method = d.getUint16(q + 10, true), flags = d.getUint16(q + 8, true);
+    let comp = d.getUint32(q + 20, true), raw = d.getUint32(q + 24, true), local = d.getUint32(q + 42, true);
+    const nl = d.getUint16(q + 28, true), xl = d.getUint16(q + 30, true), cl = d.getUint16(q + 32, true);
+    const name = new TextDecoder().decode(cd.subarray(q + 46, q + 46 + nl));
+    for (let x = q + 46 + nl; x < q + 46 + nl + xl; x += 4 + d.getUint16(x + 2, true)) {
+      if (d.getUint16(x, true) !== 1) continue;
+      let y = x + 4;
+      if (raw === 0xffffffff) { raw = le64(d, y); y += 8; }
+      if (comp === 0xffffffff) { comp = le64(d, y); y += 8; }
+      if (local === 0xffffffff) local = le64(d, y);
+    }
+    q += 46 + nl + xl + cl;
+    if (!isVideo(name)) continue;
+    if (flags & 1) throw Error('Die ZIP ist passwortgeschützt.');
+    out.push({name, open: async () => {
+      const h = view(await bytes(file, local, local + 30));
+      const start = local + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+      const data = file.slice(start, start + comp);
+      if (method === 0) return data;
+      if (method !== 8) throw Error('unbekannte ZIP-Kompression');
+      return new Response(data.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+    }});
+  }
+  return out;
+}
+
+/* ---------- MP4 lesen ---------- */
+const str = (u, a) => String.fromCharCode(...u.subarray(a, a + 4));
+function boxes(u) {
+  const out = [], d = view(u);
+  for (let p = 0; p + 8 <= u.length;) {
+    let size = d.getUint32(p), head = 8;
+    if (size === 1) { size = u64(d, p + 8); head = 16; }
+    if (size === 0) size = u.length - p;
+    if (size < head) break;
+    out.push({type: str(u, p + 4), body: u.subarray(p + head, p + size), all: u.subarray(p, p + size)});
+    p += size;
+  }
+  return out;
+}
+const find = (u, path) => path.split('/').reduce((x, t) => x && boxes(x).find(b => b.type === t)?.body, u);
+
+async function readMoov(blob) {
+  let moov = null;
+  for (let p = 0; p + 8 <= blob.size;) {
+    const h = await bytes(blob, p, p + 16), d = view(h);
+    let size = d.getUint32(0);
+    const type = str(h, 4);
+    const head = size === 1 ? 16 : 8;
+    if (size === 1) size = u64(d, 8);
+    if (size === 0) size = blob.size - p;
+    if (size < head) break;
+    if (type === 'moof') throw Error('fragmentiertes MP4');
+    if (type === 'moov') moov = await bytes(blob, p + head, p + size);
+    p += size;
+  }
+  if (!moov) throw Error('kein gültiges MP4');
+  return moov;
+}
+
+function parseTrack(trak) {
+  const mdia = find(trak, 'mdia'), stbl = find(mdia, 'minf/stbl');
+  const kind = str(find(mdia, 'hdlr'), 8);
+  if (kind !== 'vide' && kind !== 'soun') return null;
+  const mdhd = find(mdia, 'mdhd'), scale = view(mdhd).getUint32(mdhd[0] ? 20 : 12);
+  const get = t => { const b = find(stbl, t); return b && view(b); };
+  const stsz = get('stsz'), stco = get('stco'), co64 = get('co64'), stsc = get('stsc'), stts = get('stts');
+  if (!stsz || !(stco || co64)) throw Error('nicht unterstützter MP4-Aufbau');
+  const n = stsz.getUint32(8);
+  if (!n) throw Error('Spur ohne Daten');
+  const samples = Array.from({length: n}, (_, i) => ({size: stsz.getUint32(4) || stsz.getUint32(12 + 4 * i), dur: 0, cts: 0, sync: true}));
+  for (let i = 0, s = 0; i < stts.getUint32(4); i++)
+    for (let k = 0; k < stts.getUint32(8 + 8 * i) && s < n; k++) samples[s++].dur = stts.getUint32(12 + 8 * i);
+  const ctts = get('ctts');
+  if (ctts) for (let i = 0, s = 0; i < ctts.getUint32(4); i++)
+    for (let k = 0; k < ctts.getUint32(8 + 8 * i) && s < n; k++) samples[s++].cts = ctts.getInt32(12 + 8 * i);
+  const stss = get('stss');
+  if (stss) { samples.forEach(x => x.sync = false); for (let i = 0; i < stss.getUint32(4); i++) samples[stss.getUint32(8 + 4 * i) - 1].sync = true; }
+  const chunks = (stco || co64).getUint32(4);
+  for (let c = 0, s = 0, r = 0; c < chunks; c++) {
+    while (r + 1 < stsc.getUint32(4) && stsc.getUint32(8 + 12 * (r + 1)) <= c + 1) r++;
+    let off = stco ? stco.getUint32(8 + 4 * c) : u64(co64, 8 + 8 * c);
+    for (let k = 0; k < stsc.getUint32(12 + 12 * r) && s < n; k++, s++) {
+      samples[s].off = off; samples[s].chunk = c; off += samples[s].size;
+    }
+  }
+  const stsd = find(stbl, 'stsd');
+  if (view(stsd).getUint32(4) !== 1) throw Error('mehrere Formate in einer Datei');
+  const entry = boxes(stsd.subarray(8))[0], e = view(entry.body);
+  const tkhd = find(trak, 'tkhd');
+  const matrix = tkhd.slice(tkhd[0] ? 52 : 40, tkhd[0] ? 88 : 76), dims = tkhd.slice(tkhd.length - 8);
+  let format, config;
+  if (kind === 'vide') {
+    format = [entry.type, e.getUint16(24), e.getUint16(26), matrix.join('.')].join(' ');
+    config = boxes(entry.body.subarray(78)).filter(b => b.type !== 'btrt').map(b => b.all.join('.')).join('|');
+  } else {
+    const rate = e.getUint16(24), ch = e.getUint16(16);
+    format = [entry.type, ch, rate].join(' ');
+    // nur die Decoder-Einstellung vergleichen, nicht die Bitrate
+    const es = entry.body.join(',').match(/,5,(?:128,128,128,)?(\d+),(.*)$/);
+    config = es ? es[2].split(',').slice(0, +es[1]).join('.') : '';
+  }
+  let shift = 0;
+  const elst = find(trak, 'edts/elst');
+  if (elst) {
+    const d = view(elst), v1 = elst[0] === 1;
+    for (let i = 0; i < d.getUint32(4); i++) {
+      const t = v1 ? Number(d.getBigInt64(16 + 20 * i)) : d.getInt32(12 + 12 * i);
+      if (t >= 0) { shift = t; break; }
+    }
+  }
+  return {kind, scale, samples, format, config, entry: entry.all.slice(), matrix, dims, shift};
+}
+
+async function readClip(clip) {
+  const blob = await clip.open();
+  const tracks = boxes(await readMoov(blob)).filter(b => b.type === 'trak').map(b => parseTrack(b.body)).filter(Boolean);
+  const v = tracks.find(t => t.kind === 'vide'), a = tracks.find(t => t.kind === 'soun');
+  if (!v) throw Error('kein Bild');
+  return {name: clip.name, blob, v, a, format: v.format + ' / ' + (a ? a.format : 'ohne Ton')};
+}
+
+/* ---------- MP4 schreiben ---------- */
+function paramSets(entry) {
+  const kids = boxes(boxes(entry)[0].body.subarray(78));
+  const avc = kids.find(b => b.type === 'avcC')?.body, hevc = kids.find(b => b.type === 'hvcC')?.body;
+  const c = avc || hevc;
+  if (!c) return null;
+  const lenSize = (c[avc ? 4 : 21] & 3) + 1, nals = [];
+  let p = avc ? 5 : 23;
+  const take = n => { while (n--) { const l = c[p] * 256 + c[p + 1]; nals.push(c.subarray(p + 2, p + 2 + l)); p += 2 + l; } };
+  if (avc) { take(c[p++] & 31); take(c[p++]); }
+  else for (let i = 0, arrays = c[22]; i < arrays; i++) { p++; const n = c[p] * 256 + c[p + 1]; p += 2; take(n); }
+  return cat(nals.flatMap(n => [nums([n.length]).slice(4 - lenSize), n]));
+}
+
+function cat(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+function nums(list, width = 4) {
+  const out = new Uint8Array(list.length * width), d = view(out);
+  list.forEach((x, i) => width === 8 ? d.setBigInt64(i * 8, BigInt(x)) : width === 2 ? d.setUint16(i * 2, x) : d.setUint32(i * 4, x >>> 0));
+  return out;
+}
+const text = s => new TextEncoder().encode(s);
+const box = (type, ...parts) => { const body = cat(parts); return cat([nums([body.length + 8]), text(type), body]); };
+const full = (type, version, flags, ...parts) => box(type, nums([version * 2 ** 24 + flags]), ...parts);
+const runs = values => values.reduce((r, x) => { const l = r[r.length - 1]; l && l[1] === x ? l[0]++ : r.push([1, x]); return r; }, []);
+const UNITY = nums([0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]);
+
+function trackBox(id, t) {
+  const video = t.kind === 'vide';
+  const total = t.out.reduce((n, s) => n + s.dur, 0), ms = Math.round(total / t.scale * 1000);
+  const tkhd = full('tkhd', 0, 3, nums([0, 0, id, 0, ms, 0, 0]), nums([0, 0, video ? 0 : 0x100, 0], 2), t.matrix, video ? t.dims : nums([0, 0]));
+  const edts = video && t.shift ? box('edts', full('elst', 0, 0, nums([1, ms, t.shift, 0x10000]))) : new Uint8Array();
+  const mdhd = full('mdhd', 1, 0, nums([0, 0], 8), nums([t.scale]), nums([total], 8), nums([0x55c4, 0], 2));
+  const hdlr = full('hdlr', 0, 0, nums([0]), text(t.kind), nums([0, 0, 0]), text('Spur\0'));
+  const head = video ? full('vmhd', 0, 1, nums([0, 0])) : full('smhd', 0, 0, nums([0]));
+  const dinf = box('dinf', full('dref', 0, 0, nums([1]), full('url ', 0, 1)));
+  const table = (type, version, values) => { const r = runs(values); return full(type, version, 0, nums([r.length, ...r.flat()])); };
+  const stbl = [full('stsd', 0, 0, nums([t.entries.length]), ...t.entries), table('stts', 0, t.out.map(s => s.dur))];
+  if (t.out.some(s => s.cts)) stbl.push(table('ctts', t.out.some(s => s.cts < 0) ? 1 : 0, t.out.map(s => s.cts)));
+  if (t.out.some(s => !s.sync)) { const k = []; t.out.forEach((s, i) => s.sync && k.push(i + 1)); stbl.push(full('stss', 0, 0, nums([k.length]), nums(k))); }
+  stbl.push(full('stsz', 0, 0, nums([0, t.out.length]), nums(t.out.map(s => s.size))));
+  const stsc = [];
+  t.chunks.forEach((c, i) => { const l = stsc[stsc.length - 1]; if (!l || l[1] !== c.count || l[2] !== c.sdi) stsc.push([i + 1, c.count, c.sdi]); });
+  stbl.push(full('stsc', 0, 0, nums([stsc.length]), nums(stsc.flat())));
+  stbl.push(full('co64', 0, 0, nums([t.chunks.length]), nums(t.chunks.map(c => c.off), 8)));
+  return box('trak', tkhd, edts, box('mdia', mdhd, hdlr, box('minf', head, dinf, box('stbl', ...stbl))));
+}
+
+function merge(list) {
+  const first = list[0];
+  const make = t => t && {...t, out: [], chunks: [], time: 0};
+  const V = make(first.v), A = make(first.a);
+  const ftyp = box('ftyp', text('isom'), nums([512]), text('isomiso2mp41'));
+  const data = []; let pos = ftyp.length + 16, seconds = 0;
+
+  const mixed = new Set(list.map(c => c.v.config)).size > 1;
+  V.entries = [first.v.entry];
+  if (A) A.entries = [first.a.entry];
+
+  function add(T, samples) {
+    const sdi = 1;
+    let last = null;
+    for (const s of samples) {
+      if (last && last.src === s.chunk) last.count++;
+      else T.chunks.push(last = {src: s.chunk, count: 1, sdi, off: s.pos});
+      T.out.push(s);
+    }
+  }
+
+  for (const c of list) {
+    const used = [...c.v.samples, ...(c.a ? c.a.samples : [])];
+    let min = Infinity, max = 0;
+    for (const s of used) { min = Math.min(min, s.off); max = Math.max(max, s.off + s.size); }
+    if (max > c.blob.size) throw Error(c.name + ' ist unvollständig.');
+    const params = mixed ? paramSets(c.v.entry) : null;
+    if (mixed && !params) throw Error('Die Clips sind zu unterschiedlich kodiert. Nimm die Computer-Version.');
+    // Clipdaten uebernehmen; bei Bedarf die Einstellungen vor jedem Schluesselbild einfuegen.
+    let done = min;
+    const isKey = new Set(params ? c.v.samples.filter(s => s.sync) : []);
+    const moved = new Map();
+    for (const s of [...used].sort((a, b) => a.off - b.off)) {
+      moved.set(s, {pos: pos + s.off - done, size: s.size});
+      if (!isKey.has(s)) continue;
+      data.push(c.blob.slice(done, s.off), params);
+      pos += s.off - done; done = s.off;
+      moved.set(s, {pos, size: s.size + params.length});
+      pos += params.length;
+    }
+    data.push(c.blob.slice(done, max));
+    pos += max - done;
+
+    let src = 0; const start = V.time;
+    const vs = c.v.samples.map(s => {
+      const from = start + Math.round(src * V.scale / c.v.scale);
+      src += s.dur;
+      const to = start + Math.round(src * V.scale / c.v.scale);
+      return {...s, ...moved.get(s), dur: to - from, cts: Math.round(s.cts * V.scale / c.v.scale)};
+    });
+    V.time = start + Math.round(src * V.scale / c.v.scale);
+    add(V, vs);
+    seconds += src / c.v.scale;
+
+    if (A) {
+      // Ton jedes Clips endet genau mit seinem Bild, damit nichts auseinanderläuft.
+      const target = Math.round(seconds * A.scale), as = [];
+      let skip = c.a.shift;
+      for (const s of c.a.samples) {
+        if (skip >= s.dur) { skip -= s.dur; continue; }
+        const dur = Math.max(1, Math.round(s.dur * A.scale / c.a.scale));
+        if (A.time + dur / 2 > target) break;
+        as.push({...s, ...moved.get(s), dur}); A.time += dur;
+      }
+      if (as.length) { as[as.length - 1].dur += target - A.time; A.time = target; }
+      add(A, as);
+    }
+  }
+  const mvhd = full('mvhd', 0, 0, nums([0, 0, 1000, Math.round(seconds * 1000), 0x10000]), nums([0x100, 0], 2), nums([0, 0]), UNITY, nums([0, 0, 0, 0, 0, 0, 3]));
+  const moov = box('moov', mvhd, trackBox(1, V), ...(A ? [trackBox(2, A)] : []));
+  const mdat = cat([nums([1]), text('mdat'), nums([pos - ftyp.length], 8)]);
+  return {blob: new Blob([ftyp, mdat, ...data, moov], {type: 'video/mp4'}), seconds, mixed};
+}
+
+/* ---------- Oberfläche ---------- */
+const busy = on => { $('zip').disabled = $('vids').disabled = on; $('go').disabled = on || !clips.length; };
+
+async function choose(load) {
+  clips = []; result = null; busy(true);
+  $('list').replaceChildren(); $('msg').textContent = $('skip').textContent = ''; $('save').hidden = true;
+  $('info').textContent = 'Lese Dateien …';
+  try {
+    clips = (await load()).sort(compare);
+    for (const c of clips) {
+      const li = document.createElement('li');
+      li.textContent = c.name; if (sortKey(c.name)[0]) li.className = 'warn';
+      $('list').append(li);
+    }
+    const odd = clips.filter(c => sortKey(c.name)[0]).length;
+    $('info').textContent = clips.length + ' Videos gefunden.' + (odd ? ' ' + odd + ' ohne Season/Episode stehen am Ende (orange).' : '');
+  } catch (e) { $('info').textContent = e.message; }
+  busy(false);
+}
+$('zip').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) choose(() => readZip(f)); };
+$('vids').onchange = e => {
+  const files = [...e.target.files]; e.target.value = '';
+  if (files.length) choose(async () => files.filter(f => isVideo(f.name)).map(f => ({name: f.name, open: async () => f})));
+};
+
+$('go').onclick = async () => {
+  busy(true); $('save').hidden = true; $('skip').textContent = '';
+  try {
+    const read = [], skipped = [];
+    for (const [i, c] of clips.entries()) {
+      $('msg').textContent = `Lese Clip ${i + 1} von ${clips.length} …`;
+      try { read.push(await readClip(c)); } catch (e) { skipped.push(`${c.name} (${e.message})`); }
+    }
+    const count = {}; read.forEach(c => count[c.format] = (count[c.format] || 0) + 1);
+    const main = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
+    const good = read.filter(c => c.format === main);
+    read.filter(c => c.format !== main).forEach(c => skipped.push(c.name + ' (anderes Format)'));
+    if (skipped.length) $('skip').textContent = `Nicht enthalten (${skipped.length}): ${skipped.join(', ')}. Die Computer-Version kann abweichende Formate angleichen.`;
+    if (!good.length) throw Error('Kein Clip konnte gelesen werden.');
+    $('msg').textContent = 'Füge zusammen …';
+    result = merge(good);
+    const s = Math.round(result.seconds);
+    $('msg').textContent = `Fertig: ${good.length} Clips, ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} Minuten, ${Math.round(result.blob.size / 1e6)} MB.` +
+      (result.mixed ? ' Die Clips sind unterschiedlich kodiert. Prüfe das Video; ruckelt es, nimm die Computer-Version.' : '');
+    $('save').hidden = false;
+  } catch (e) { $('msg').textContent = 'Fehler: ' + e.message; }
+  busy(false);
+};
+
+const host = window.claude?.use ? window.claude.use('downloads') : Promise.resolve(null);
+$('save').onclick = async () => {
+  const downloads = await host;
+  try {
+    if (downloads) await downloads.save({filename: 'Gesamtvideo.mp4', data: result.blob});
+    else if (window.claude) throw Error('Speichern geht in dieser Ansicht nicht. Öffne die Seite im Browser.');
+    else { const a = document.createElement('a'); a.href = URL.createObjectURL(result.blob); a.download = 'Gesamtvideo.mp4'; a.click(); }
+  } catch (e) {
+    $('skip').textContent = e.code === 'declined' ? 'Speichern abgebrochen.' : e.code ? 'Speichern fehlgeschlagen (' + e.code + '). Öffne die Seite im Browser und versuche es erneut.' : e.message;
+  }
+};
+</script>
+</html>
